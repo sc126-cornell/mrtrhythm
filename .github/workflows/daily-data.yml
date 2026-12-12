@@ -27,15 +27,19 @@ jobs:
           TDX_CLIENT_ID: ${{ secrets.TDX_CLIENT_ID }}
           TDX_CLIENT_SECRET: ${{ secrets.TDX_CLIENT_SECRET }}
         run: |
-          npx tsx pipeline/fetch.ts
-          npx tsx pipeline/build-network.ts
-          npx tsx pipeline/build-timetable.ts
-          npx tsx pipeline/validate.ts
+          # 輸出同時留存：失敗時由下方心跳步驟把尾段寫進 HEALTH.md
+          set -o pipefail
+          npx tsx pipeline/fetch.ts 2>&1 | tee -a /tmp/run.log
+          npx tsx pipeline/build-network.ts 2>&1 | tee -a /tmp/run.log
+          npx tsx pipeline/build-timetable.ts 2>&1 | tee -a /tmp/run.log
+          npx tsx pipeline/validate.ts 2>&1 | tee -a /tmp/run.log
 
       - name: 有變更才 commit（generatedAt 戳記使每日必有一筆版本，屬預期）
         run: |
           git config user.name "jiezou-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # HEALTH.md 存在 ⟺ 管線目前是壞的；成功即清除
+          git rm -q -f --ignore-unmatch pipeline/HEALTH.md
           git add web/public/data
           if git diff --cached --quiet; then
             echo "資料無變更，跳過 commit"
@@ -43,3 +47,29 @@ jobs:
             git commit -m "data: 每日自動更新 $(TZ=Asia/Taipei date +%F)"
             git push
           fi
+
+      # GitHub 會在 repo 連續 60 天零活動時自動停用排程（disabled_inactivity），
+      # 而 bot 只在成功時 commit —— 管線一壞就沒有活動，排程最終被停用，
+      # 連紅燈通知都跟著消失（捷奏 2026-11-14 即如此整整一個月沒跑）。
+      # 失敗時留一筆心跳：job 照樣紅、通知照樣寄，但 repo 保持活動，
+      # 排程永不被停用，問題修好後下一次排程自己恢復。
+      - name: 失敗時留心跳（避免排程被 GitHub 以 60 天無活動停用）
+        if: failure()
+        run: |
+          git config user.name "jiezou-data-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          {
+            echo "# 每日管線：目前故障中"
+            echo
+            echo "- 最後失敗: $(TZ=Asia/Taipei date '+%F %H:%M') 台北"
+            echo "- Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "線上資料停留在最後一次成功的版本。修好後下一次排程會自動恢復，此檔同時自動刪除。"
+            echo
+            echo '```'
+            tail -n 25 /tmp/run.log 2>/dev/null || echo '(no output captured)'
+            echo '```'
+          } > pipeline/HEALTH.md
+          git add pipeline/HEALTH.md
+          git commit -m "chore: 每日管線失敗心跳 $(TZ=Asia/Taipei date +%F) [skip ci]" || exit 0
+          git push
