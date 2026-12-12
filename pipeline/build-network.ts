@@ -144,11 +144,96 @@ interface TdxS2S {
   }>
 }
 
+interface TdxStt {
+  RouteID: string
+  LineID: string
+  StationID: string
+  StationName?: { Zh_tw: string; En: string }
+  Direction: 0 | 1
+  DestinationStaionID: string
+  Timetables: Array<{ Sequence: number; DepartureTime: string }>
+  ServiceDay?: Record<string, unknown>
+}
+
 const stations = load<TdxStation[]>('Station')
 const shapes = load<TdxShape[]>('Shape')
 const s2s = load<TdxS2S[]>('S2STravelTime')
+const stt = load<TdxStt[]>('StationTimeTable')
 
 const staById = new Map(stations.map((s) => [s.StationID, s]))
+const warnings: string[] = []
+
+// ---------- 新通車端點站：TDX 各端點更新不同步的補丁 ----------
+// 實測（2026-09）：信義線東延段 R01 廣慈/奉天宮 8/30 通車，StationTimeTable 自 9/16 起已有 R01
+// （R-1／R-2 往象山方向改以 R01 為終點），但 S2STravelTime 的交路站鏈仍只到 R02，
+// 造成 build-timetable 找不到涵蓋 R01 的站鏈 → 紅線整條缺席 → 驗證失敗。
+// 作法：時刻表出現、但交路站鏈沒有的端點站，接到相鄰端點上；
+//   站間時間由時刻表實測推得，車站座標優先用 TDX Station，缺才用下方備援值。
+// TDX 補齊 S2S 後（站鏈已含該站），此補丁自動不生效。
+interface Extension {
+  line: string
+  station: string
+  adjacentTo: string
+  fallback: { zh: string; en: string; lonlat: Pt }
+  defaultRunTime: number // 秒；時刻表推不出時使用
+}
+const EXTENSIONS: Extension[] = [
+  {
+    line: 'R',
+    station: 'R01',
+    adjacentTo: 'R02',
+    fallback: { zh: '廣慈/奉天宮', en: 'Guangci/Fengtian Temple', lonlat: [121.581881, 25.037469] },
+    defaultRunTime: 120,
+  },
+]
+
+const median = (xs: number[]): number => {
+  const a = [...xs].sort((x, y) => x - y)
+  return a.length ? a[Math.floor(a.length / 2)] : NaN
+}
+const hhmmToSec = (t: string): number => {
+  const [h, m] = t.split(':').map(Number)
+  return h * 3600 + m * 60 + (h < 3 ? 86400 : 0)
+}
+
+// 由時刻表推「新站發車 → 相鄰站發車」的實測間隔（同交路同方向同終點的配對）
+function measuredGap(station: string, adjacentTo: string): number | null {
+  const diffs: number[] = []
+  const key = (r: TdxStt) => `${r.RouteID}|${r.Direction}|${r.DestinationStaionID}|${JSON.stringify(r.ServiceDay ?? {})}`
+  const fromRows = new Map(stt.filter((r) => r.StationID === station).map((r) => [key(r), r]))
+  for (const r of stt) {
+    if (r.StationID !== adjacentTo) continue
+    const f = fromRows.get(key(r))
+    if (!f) continue
+    const nexts = r.Timetables.map((t) => hhmmToSec(t.DepartureTime)).sort((a, b) => a - b)
+    for (const t of f.Timetables) {
+      const t0 = hhmmToSec(t.DepartureTime)
+      const n = nexts.find((x) => x > t0 && x - t0 <= 600)
+      if (n !== undefined) diffs.push(n - t0)
+    }
+  }
+  return diffs.length >= 5 ? median(diffs) : null
+}
+
+const activeExt = EXTENSIONS.filter((e) => {
+  const inStt = stt.some((r) => r.LineID === e.line && (r.StationID === e.station || r.DestinationStaionID === e.station))
+  const inS2s = s2s.some(
+    (r) => r.LineID === e.line && r.TravelTimes.some((t) => t.FromStationID === e.station || t.ToStationID === e.station),
+  )
+  return inStt && !inS2s
+})
+for (const e of activeExt) {
+  if (!staById.has(e.station)) {
+    const sttName = stt.find((r) => r.StationID === e.station)?.StationName
+    staById.set(e.station, {
+      StationID: e.station,
+      StationName: { Zh_tw: sttName?.Zh_tw ?? e.fallback.zh, En: sttName?.En ?? e.fallback.en },
+      StationPosition: { PositionLon: e.fallback.lonlat[0], PositionLat: e.fallback.lonlat[1] },
+    })
+    warnings.push(`補站 ${e.station}：TDX Station 尚無此站，座標用備援值`)
+  }
+  console.log(`補站 ${e.station}：S2S 交路站鏈尚未收錄，接到 ${e.adjacentTo} 端`)
+}
 const staPt = (id: string): Pt => {
   const s = staById.get(id)
   if (!s) throw new Error(`未知車站 ${id}`)
@@ -165,7 +250,6 @@ const LINE_META: Record<string, { name: string; color: string }> = {
 
 // ---------- 主流程 ----------
 const round5 = (v: number) => Math.round(v * 1e5) / 1e5
-const warnings: string[] = []
 
 interface RouteOut {
   id: string
@@ -191,6 +275,29 @@ const lines = Object.keys(LINE_META).map((lineId) => {
   const routes: RouteOut[] = lineRoutes.map((r) => {
     // 站鏈：S2S TravelTimes 的 From 串起來＋最後一個 To
     const ids = [r.TravelTimes[0].FromStationID, ...r.TravelTimes.map((t) => t.ToStationID)]
+    const runTimes = r.TravelTimes.map((t) => t.RunTime)
+    const stopTimes = r.TravelTimes.map((t) => t.StopTime)
+    // 新通車端點站：接在相鄰端點外側（見上方 EXTENSIONS）
+    for (const e of activeExt) {
+      if (e.line !== lineId || ids.includes(e.station)) continue
+      const atHead = ids[0] === e.adjacentTo
+      const atTail = ids[ids.length - 1] === e.adjacentTo
+      if (!atHead && !atTail) continue
+      const dwell = Math.round(median(stopTimes)) || 30
+      const gap = measuredGap(e.station, e.adjacentTo)
+      const run = gap !== null ? Math.max(60, Math.round(gap - dwell)) : e.defaultRunTime
+      if (gap === null) warnings.push(`${r.RouteID} ${e.station}↔${e.adjacentTo}: 時刻表推不出站間時間，用預設 ${run}s`)
+      if (atHead) {
+        ids.unshift(e.station)
+        runTimes.unshift(run)
+        stopTimes.unshift(dwell)
+      } else {
+        ids.push(e.station)
+        runTimes.push(run)
+        stopTimes.push(dwell)
+      }
+      console.log(`  ${r.RouteID}: 接上 ${e.station}（站間 ${run}s、停站 ${dwell}s${gap !== null ? '，時刻表實測' : '，預設值'}）`)
+    }
     const shape: Pt[] = []
     const stationKm: number[] = [0]
     let total = 0
@@ -262,8 +369,8 @@ const lines = Object.keys(LINE_META).map((lineId) => {
       id: r.RouteID,
       kind,
       stations: ids,
-      runTimes: r.TravelTimes.map((t) => t.RunTime),
-      stopTimes: r.TravelTimes.map((t) => t.StopTime),
+      runTimes,
+      stopTimes,
       shape: shape.map(([x, y]) => [round5(x), round5(y)] as Pt),
       chainage: cumLen(shape).map(Math.round),
       stationKm: stationKm.map(Math.round),
