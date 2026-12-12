@@ -1,6 +1,6 @@
 // T1.6 資料驗證器：檢查 network.json 與 tt-*.json 是否符合 SDD §4.3 門檻
 // 供 CI 使用：任一門檻不過 → exit 1（每日管線失敗時保留昨日資料）
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { ROOT } from './lib.ts'
 
@@ -30,7 +30,33 @@ const ok = (cond: boolean, msg: string) => {
 // ---- network.json ----
 const net = load<Network>('network.json')
 const routeById = new Map<string, Network['lines'][0]['routes'][0]>()
-ok(net.lines.length === 5, `路線數 ${net.lines.length} ≠ 5`)
+
+// ---- 上游對照：門檻不寫死「5 線 11 交路」，改問 TDX 給的有沒有全進 network.json ----
+// 寫死等值對「新線被靜默丟掉」完全盲目：build-network 以 LINE_META 為迴圈基準，
+// TDX 多一條線時 net.lines.length 仍是 5，檢查照過，而那條線在地圖上根本不存在。
+// 反過來，寫死等值也會在北捷增開交路時讓每日更新平白停擺
+// （姊妹作 nycrhythm 就因為 shapes===257 停了六週）。對照上游兩者都解決。
+const RAW = resolve(ROOT, 'pipeline/raw')
+const missRaw = ['S2STravelTime', 'StationTimeTable', 'Frequency'].filter((n) => !existsSync(resolve(RAW, `${n}.json`)))
+if (missRaw.length) {
+  console.log(`❌ pipeline/raw 缺 ${missRaw.join('、')} —— 請先跑 pipeline/fetch.ts`)
+  process.exit(1)
+}
+const loadRaw = <T>(p: string): T => JSON.parse(readFileSync(resolve(RAW, `${p}.json`), 'utf8')) as T
+type SvcDay = Record<string, boolean>
+const s2s = loadRaw<Array<{ LineID: string; RouteID: string }>>('S2STravelTime')
+const stt = loadRaw<Array<{ RouteID: string; ServiceDay: SvcDay }>>('StationTimeTable')
+const freq = loadRaw<Array<{ LineID: string; ServiceDay: SvcDay }>>('Frequency')
+const DAY_FLAG: Record<string, string> = { weekday: 'Monday', sat: 'Saturday', sun: 'Sunday' }
+const upLines = new Set(s2s.map((r) => r.LineID))
+const upRoutes = new Set(s2s.map((r) => r.RouteID))
+// 壓艙：raw 壞掉時上下游同時為空，對照會假性通過
+ok(upLines.size >= 3 && upRoutes.size >= 8, `TDX 來源異常（線 ${upLines.size}／交路 ${upRoutes.size}）`)
+const missLines = [...upLines].filter((id) => !net.lines.some((l) => l.id === id))
+ok(
+  missLines.length === 0,
+  `TDX 有、network.json 缺的線別: ${missLines.join(', ')}（新線通車須在 build-network 的 LINE_META 補名稱與色票）`,
+)
 let routeCount = 0
 for (const line of net.lines) {
   const staSet = new Set(line.stations.map((s) => s.id))
@@ -49,7 +75,9 @@ for (const line of net.lines) {
     ok(len > 800 && len < 40000, `${r.id} 全長 ${len}m 不合理`)
   }
 }
-ok(routeCount === 11, `交路數 ${routeCount} ≠ 11`)
+// 交路只可能從 S2S 衍生，故不會多出；只需檢查有沒有漏
+const missRoutes = [...upRoutes].filter((id) => !routeById.has(id))
+ok(missRoutes.length === 0, `TDX 有、network.json 缺的交路: ${missRoutes.join(', ')}`)
 if (net.meta.warnings.length > 10) warns.push(`network 警告 ${net.meta.warnings.length} 筆（>10）`)
 
 // ---- tt-*.json ----
@@ -98,13 +126,17 @@ for (const day of ['weekday', 'sat', 'sun']) {
   ok(badKmOrder === 0, `tt-${day}: ${badKmOrder} 班沿 path 里程非單調`)
   ok(badMono === 0, `tt-${day}: ${badMono} 個站間時刻倒退`)
   if (badGap > 0) warns.push(`tt-${day}: ${badGap} 個站間 >15min 的長間隔`)
-  // G-2 台電大樓區間車僅平日行駛（實測），假日缺席屬預期
-  const allowMissing = day === 'weekday' ? new Set<string>() : new Set(['G-2'])
-  const missing = [...routeById.keys()].filter((id) => !seenRoutes.has(id))
-  ok(
-    missing.every((id) => allowMissing.has(id)),
-    `tt-${day}: 缺交路 ${missing.join(',') || '無'}（允許缺席：${[...allowMissing].join(',') || '無'}）`,
-  )
+  // 「該有班次卻沒有」以上游為準，不寫死哪條交路哪天不開：
+  // TDX 當日 StationTimeTable 有列的交路，tt 就必須串出班次；沒列者缺席屬預期
+  // （G-2 台電大樓區間車假日本就無列，故自動豁免，白名單不必再人工維護；
+  //   新交路若 S2S 先行、時刻表未到，也不會讓每日更新平白停擺）。
+  // BR-1 文湖線無 StationTimeTable，改以 Frequency 當上游。
+  const upToday = new Set(stt.filter((r) => r.ServiceDay[DAY_FLAG[day]]).map((r) => r.RouteID))
+  const brDay = (sd: SvcDay) => (day === 'weekday' ? sd.Monday : sd.Saturday || sd.Sunday)
+  if (freq.some((f) => f.LineID === 'BR' && brDay(f.ServiceDay)))
+    for (const r of net.lines.find((l) => l.id === 'BR')?.routes ?? []) upToday.add(r.id)
+  const missing = [...routeById.keys()].filter((id) => upToday.has(id) && !seenRoutes.has(id))
+  ok(missing.length === 0, `tt-${day}: 缺交路 ${missing.join(',')}（TDX 當日有時刻表卻沒串出班次）`)
 
   const synth = tt.trips.filter((t) => t.synthetic).length
   ok(synth > 200 && synth < 600, `tt-${day}: BR 合成班次 ${synth} 超出 200–600`)
@@ -118,5 +150,5 @@ if (errors.length) {
   console.log(`\n共 ${errors.length} 個錯誤`)
   process.exitCode = 1
 } else {
-  console.log(`✅ 全數通過（11 交路、3 種日別、警告 ${warns.length} 筆）`)
+  console.log(`✅ 全數通過（${routeCount} 交路、3 種日別、警告 ${warns.length} 筆，線別與交路皆與 TDX 上游一致）`)
 }
