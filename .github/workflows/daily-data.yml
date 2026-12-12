@@ -66,6 +66,17 @@ jobs:
             echo
             echo "線上資料停留在最後一次成功的版本。修好後下一次排程會自動恢復，此檔同時自動刪除。"
             echo
+            # 驗證器的錯誤行單獨抓出來：tail 不保證涵蓋得到（錯誤可能在更早的輸出裡）
+            if grep -q '^❌' /tmp/run.log 2>/dev/null; then
+              echo "## 驗證未通過"
+              echo
+              echo '```'
+              grep '^❌' /tmp/run.log
+              echo '```'
+              echo
+            fi
+            echo "## 輸出尾段"
+            echo
             echo '```'
             tail -n 25 /tmp/run.log 2>/dev/null || echo '(no output captured)'
             echo '```'
