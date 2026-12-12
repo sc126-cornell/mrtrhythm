@@ -17,6 +17,7 @@ interface Network {
 }
 interface TT {
   serviceDay: string
+  skipped?: string[]
   trips: Array<{ route: string; dir: 0 | 1; synthetic: boolean; path: string; stops: Array<{ s: string; d: number }> }>
 }
 
@@ -56,6 +57,9 @@ const BANDS: Record<string, [number, number]> = { weekday: [2400, 3600], sat: [2
 for (const day of ['weekday', 'sat', 'sun']) {
   const tt = load<TT>(`tt-${day}.json`)
   ok(tt.serviceDay === day, `tt-${day} serviceDay 欄位不符`)
+  // 串班時整組被丟棄＝無聲漏班次，單看「缺交路」抓不到（該交路的其他群組仍在）
+  const skipped = tt.skipped ?? []
+  ok(skipped.length === 0, `tt-${day}: ${skipped.length} 組終點群組被丟棄 → ${skipped.join('；')}`)
   const [lo, hi] = BANDS[day]
   ok(tt.trips.length >= lo && tt.trips.length <= hi, `tt-${day} 班次數 ${tt.trips.length} 超出 ${lo}–${hi}`)
 

@@ -86,6 +86,9 @@ for (const serviceDay of ['weekday', 'sat', 'sun'] as const) {
   const flag = DAY_FLAG[serviceDay]
   const trips: Trip[] = []
   const stats: string[] = []
+  // 被整組丟棄的終點群組。僅印在 log 時會無聲漏資料（實測 R-2 平日往大安曾漏 60 班），
+  // 故寫進輸出讓 validate 擋下——驗證不過即不 commit，線上保留昨日的完整班表。
+  const skipped: string[] = []
 
   // ---- 串班（BL/G/O/R；BR 無 StationTimeTable）----
   // 實測：同一（RouteID×Direction）可含多個「終點群組」，且群組可超出該交路的 S2S 站鏈
@@ -116,7 +119,7 @@ for (const serviceDay of ['weekday', 'sat', 'sun'] as const) {
               const di = ch.indexOf(dest)
               if (di < 0) continue
               const idxs = [...staMap.keys()].map((s) => ch.indexOf(s))
-              if (idxs.some((i) => i < 0 || i >= di)) continue
+              if (idxs.some((i) => i < 0 || i > di)) continue
               const start = Math.min(...idxs)
               if (di - start < pickSpan) {
                 const runsA = rev ? [...rt.runTimes].reverse() : rt.runTimes
@@ -127,6 +130,7 @@ for (const serviceDay of ['weekday', 'sat', 'sun'] as const) {
             }
           }
           if (!pick) {
+            skipped.push(`${route.id} dir${dir}→${dest}（${staMap.size} 站）`)
             stats.push(`⚠️ ${route.id} dir${dir}→${dest}: 無可涵蓋的交路鏈，跳過（${staMap.size} 站）`)
             continue
           }
@@ -278,7 +282,7 @@ for (const serviceDay of ['weekday', 'sat', 'sun'] as const) {
   }
 
   trips.sort((a, b) => a.stops[0].d - b.stops[0].d)
-  const out = { serviceDay, generatedAt: new Date().toISOString(), trips }
+  const out = { serviceDay, generatedAt: new Date().toISOString(), skipped, trips }
   writeFileSync(resolve(DATA, `tt-${serviceDay}.json`), JSON.stringify(out))
   const stopsTotal = trips.reduce((a, t) => a + t.stops.length, 0)
   console.log(`\n=== tt-${serviceDay}.json：${trips.length} 班 / ${stopsTotal} 停靠 / ${(JSON.stringify(out).length / 1024).toFixed(0)}KB ===`)
